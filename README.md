@@ -1,194 +1,248 @@
-# Adaptive Reading Recommender API v1
+# MATATAG Adaptive Reading Recommender API v2
 
-Deterministic FastAPI recommender for Grade 1-3 adaptive reading intervention.
+Deterministic FastAPI service that recommends the next MATATAG reading
+subdomain and one activity difficulty for Grade 1-3 learners.
 
-## Responsibilities
+It does not generate activities, analyze audio, or store student data.
 
-The API decides:
+## Aligned service flow
 
-1. which competency the learner should practice next, and
-2. which difficulty should be used.
+1. The Activity Generator creates an activity tagged with `grade`, `subdomain`,
+   `competency_code`, `activity_type`, and one selected `difficulty`.
+2. The Reading API measures speech-ready activities. The application backend
+   scores selection, matching, ordering, and comprehension items.
+3. This recommender updates only the completed activity's subdomain.
+4. It returns an `activity_query` containing the grade, subdomain, and selected
+   difficulty the backend should use to find an unused activity.
 
-It does **not** generate activities and it does **not** store student data.
-Your main backend stores assessment results, attempts, competency state, used activity IDs, and bundle history.
+The backend remains responsible for choosing an exact `competency_code` and
+activity from its stored curriculum-aligned inventory.
 
-## Competencies
+## Grade-valid subdomains
 
-- `foundational_reading`
-- `reading_fluency`
-- `reading_comprehension`
+| Grade | Subdomains |
+|---|---|
+| 1 | Phonological Awareness; Phonics and Word Study; Vocabulary and Word Knowledge; Book and Print Knowledge; Comprehending and Analyzing Text |
+| 2 | Phonological Awareness; Phonics and Word Study; Vocabulary and Word Knowledge; Comprehending and Analyzing Text |
+| 3 | Phonics and Word Study; Vocabulary and Word Knowledge; Comprehending and Analyzing Text |
 
-## Difficulty
+The service rejects states or completed activities containing subdomains that
+are not available for the learner's grade.
 
-- `easy`
-- `medium`
-- `hard`
+## Measurement policy
 
-## Scoring defaults
+The attempt score depends on the activity and subdomain:
 
-### Foundational Reading
+| Evidence | Use |
+|---|---|
+| Word accuracy | Oral phonics, sight-word, and isolated-word activities |
+| Backend `task_score` | Rhyming, matching, sorting, sequencing, true/false, fill-in-the-blank, and vocabulary tasks |
+| Comprehension/task score | Comprehending and Analyzing Text |
+| Teacher-validated score | Explicit override when a teacher reviewed the attempt |
+| WCPM | Diagnostic only until locally calibrated |
+| Experimental prosody | Diagnostic only; not part of mastery |
 
-- Accuracy: 80%
-- Speed: 20%
+Attempts with blocking Reading API quality flags are rejected and recommended
+for retry. They do not change proficiency or confidence.
 
-### Reading Fluency
+## Difficulty policy
 
-- Accuracy: 40%
-- Speed: 35%
-- Prosody: 25%
+Difficulty means the demand of the next activity. It is not an official MATATAG,
+CRLA, or Phil-IRI classification.
 
-### Reading Comprehension
+Default application policy:
 
-- Comprehension-question score: 100%
+- Initial score `0-59` -> Easy
+- Initial score `60-84` -> Medium
+- Initial score `85-100` -> Hard
+- Move up after two accepted attempts at the assigned difficulty scoring `85+`
+- Move down after two accepted attempts at the assigned difficulty scoring below `60`
+- Otherwise remain at the current difficulty
+- Difficulty changes by only one level at a time
 
-These are configurable application defaults, not official MATATAG thresholds.
-
-## Difficulty defaults
-
-- 0-59: Easy
-- 60-79: Medium
-- 80-100: Hard
-
-A change in difficulty requires repeated evidence by default (`LEVEL_CHANGE_EVIDENCE_COUNT=2`).
-
-## Competency selection
-
-If the three competency scores are close, the recommender uses balanced rotation.
-
-Example with `80 / 80 / 80`:
+Proficiency is updated with an exponential moving average:
 
 ```text
-Foundational -> Fluency -> Comprehension -> Foundational -> ...
+updated = previous × (1 - alpha) + attempt × alpha
 ```
 
-If there is a significant gap (default 10 points), the weakest competency is prioritized. To avoid over-focus, after two consecutive activities in the same weakest competency, the engine can temporarily select the next weakest area.
+The default `alpha` is `0.30`.
+
+These values are visible through `/config` and should be calibrated using your
+pilot data and teacher review before being treated as validated intervention
+criteria.
+
+## Selection logic
+
+1. Prioritize a grade-valid subdomain that has not been assessed yet.
+2. If subdomain estimates are close, use balanced rotation.
+3. If the score gap is significant, prioritize the weakest subdomain.
+4. After repeated focus on the same weak subdomain, temporarily rotate to the
+   next weakest area to prevent over-focus.
 
 ## Endpoints
 
-### `GET /health`
+- `GET /` - service information
+- `GET /health` - health and policy version
+- `GET /metadata` - grade/subdomain and measurement contract
+- `GET /config` - active adaptation values
+- `POST /initialize` - create initial subdomain state
+- `POST /recommend` - process an activity attempt and return the next query
 
-Health check. No API key is required.
+`/config`, `/initialize`, and `/recommend` require `X-App-Key` when
+`APP_API_KEY` is configured.
 
-### `GET /config`
+## Initialize
 
-Shows the active weights and thresholds.
-
-### `POST /initialize`
-
-Use after the first-login assessment.
-
-Example:
+Assessment scores may be partial. Missing grade-valid subdomains are created as
+unassessed and prioritized at Easy difficulty.
 
 ```json
 {
   "student_id": 17,
   "grade": 2,
   "assessment_scores": {
-    "foundational_reading": 80,
-    "reading_fluency": 80,
-    "reading_comprehension": 80
+    "Phonics and Word Study": 72,
+    "Comprehending and Analyzing Text": 65
   }
 }
 ```
 
-The response returns the initial state for all competencies plus the first recommended competency and difficulty.
+The response stores state by exact MATATAG subdomain:
 
-### `POST /recommend`
+```json
+{
+  "subdomain_states": {
+    "Phonological Awareness": {
+      "proficiency": null,
+      "difficulty": null,
+      "confidence": 0,
+      "attempt_count": 0
+    },
+    "Phonics and Word Study": {
+      "proficiency": 72,
+      "difficulty": "medium",
+      "confidence": 0.6,
+      "attempt_count": 0
+    }
+  },
+  "next_recommendation": {
+    "subdomain": "Phonological Awareness",
+    "difficulty": "easy",
+    "activity_query": {
+      "grade": 2,
+      "subdomain": "Phonological Awareness",
+      "difficulty": "easy"
+    }
+  }
+}
+```
 
-Call after a learner completes an intervention activity.
+## Recommend: speech-ready activity
 
-Example:
+Pass the Reading API v4 measurement profile and measurements without converting
+raw WCPM into a made-up percentage.
 
 ```json
 {
   "student_id": 17,
   "grade": 2,
   "completed_activity": {
-    "activity_id": 502,
-    "bundle_id": 101,
-    "competency": "reading_fluency",
+    "activity_id": "act-502",
+    "bundle_id": "bundle-101",
+    "subdomain": "Phonics and Word Study",
+    "competency_code": "EN2PWS-I-3",
+    "activity_type": "phonics",
     "difficulty": "medium"
   },
   "performance": {
-    "accuracy_score": 88,
-    "speed_score": 75,
-    "prosody_score": 72,
-    "comprehension_score": null
+    "measurement_profile": "oral_word_accuracy",
+    "measurements": {
+      "word_accuracy_percent": 88,
+      "wcpm": 42,
+      "experimental_prosody_indicator": 71
+    },
+    "quality_flags": [],
+    "scoring_profile_version": "reading-v4.0"
   },
   "current_state": {
-    "foundational_reading": {
-      "proficiency": 78,
+    "Phonological Awareness": {
+      "proficiency": 75,
       "difficulty": "medium",
-      "confidence": 0.70,
-      "attempt_count": 3
+      "confidence": 0.68,
+      "attempt_count": 2
     },
-    "reading_fluency": {
-      "proficiency": 65,
+    "Phonics and Word Study": {
+      "proficiency": 70,
       "difficulty": "medium",
-      "confidence": 0.70,
-      "attempt_count": 3
+      "confidence": 0.68,
+      "attempt_count": 2
     },
-    "reading_comprehension": {
-      "proficiency": 54,
-      "difficulty": "easy",
-      "confidence": 0.60,
+    "Vocabulary and Word Knowledge": {
+      "proficiency": 74,
+      "difficulty": "medium",
+      "confidence": 0.68,
+      "attempt_count": 2
+    },
+    "Comprehending and Analyzing Text": {
+      "proficiency": 62,
+      "difficulty": "medium",
+      "confidence": 0.6,
       "attempt_count": 1
     }
   },
-  "recent_history": [
-    {
-      "competency": "reading_comprehension",
-      "difficulty": "easy",
-      "score": 55
-    },
-    {
-      "competency": "reading_fluency",
-      "difficulty": "medium",
-      "score": 70
-    }
-  ]
+  "recent_history": []
 }
 ```
 
-The response contains:
+## Recommend: backend-scored activity
 
-- score for the completed activity,
-- updated proficiency for only that competency,
-- move-up / stay / move-down decision,
-- updated competency state,
-- next competency,
-- next difficulty,
-- reason codes.
-
-## Important integration rule
-
-The Reading API gives measurements. The activity metadata gives those measurements context.
-
-- Foundational Reading activity -> update Foundational Reading only.
-- Reading Fluency activity -> update Reading Fluency only.
-- Reading Comprehension activity -> update Reading Comprehension only.
-
-The main backend then uses the returned competency + difficulty to select an unused activity from the database.
-
-## Local run
-
-```bash
-pip install -r requirements.txt
-uvicorn main:app --reload
+```json
+{
+  "measurement_profile": "backend_scored",
+  "measurements": {
+    "task_score": 80
+  },
+  "quality_flags": []
+}
 ```
 
-Open:
+Use this for objective game interactions. For comprehension activities, the
+backend may provide `comprehension_score` through an oral-passage profile or a
+deterministic `task_score` through `backend_scored`.
 
-```text
-http://127.0.0.1:8000/docs
+## Migration from v1
+
+This is a breaking contract change:
+
+- `competency` becomes `subdomain` plus `competency_code`.
+- `CurrentState` broad fields become a dictionary keyed by subdomain.
+- Old `accuracy_score`, `speed_score`, and `prosody_score` fields are replaced by
+  a measurement profile and nested measurements.
+- WCPM and experimental prosody no longer affect proficiency.
+- The response uses `completed_subdomain_update`.
+
+Migrate stored learner state before switching production traffic. Do not silently
+copy the old three broad scores into all subdomains; initialize missing subdomains
+as unassessed or map them through a teacher-approved migration rule.
+
+## Local development
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+uvicorn main:app --reload
+pytest -q
 ```
 
 ## Render
 
-Set at least:
+Configure at minimum:
 
 ```text
 APP_API_KEY=<private server-to-server key>
 ```
 
-Do not expose `APP_API_KEY` to the web/mobile frontend. The main backend should call this service.
+The PHP backend should call this service. Do not expose `APP_API_KEY` to the web
+or mobile frontend.
