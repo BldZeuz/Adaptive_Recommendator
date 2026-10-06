@@ -12,17 +12,13 @@ services:
         sync: false
       - key: EMA_ALPHA
         value: "0.30"
-      - key: INITIAL_EASY_MAX
+      - key: EASY_MAX
         value: "59"
-      - key: INITIAL_MEDIUM_MAX
-        value: "84"
-      - key: PROMOTE_THRESHOLD
-        value: "85"
-      - key: SUPPORT_THRESHOLD
-        value: "60"
+      - key: MEDIUM_MAX
+        value: "79"
       - key: SIGNIFICANT_GAP
         value: "10"
-      - key: MAX_SAME_SUBDOMAIN_IN_ROW
+      - key: MAX_SAME_COMPETENCY_IN_ROW
         value: "2"
       - key: LEVEL_CHANGE_EVIDENCE_COUNT
         value: "2"
